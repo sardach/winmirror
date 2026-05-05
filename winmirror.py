@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
 import argparse
+import atexit
+import signal
 import re
 import subprocess
 import sys
@@ -14,6 +16,20 @@ gi.require_version("Pango", "1.0")
 gi.require_version("PangoCairo", "1.0")
 
 from gi.repository import Gdk, GdkX11, GLib, Gtk, Pango, PangoCairo
+
+
+KNOWN_STUCK_MODIFIERS = (
+    "ISO_Level3_Shift",
+    "Alt_R",
+    "Alt_L",
+    "Shift_L",
+    "Shift_R",
+    "Control_L",
+    "Control_R",
+    "Super_L",
+    "Super_R",
+    "Meta_L",
+)
 
 
 def parse_window_id(value):
@@ -128,6 +144,10 @@ class MirrorApp:
         self.crop_drag_current_source = None
         self.crop_toggle_button = None
         self.crop_status_label = None
+        self.forwarded_keydowns = set()
+        self.forwarded_buttons = set()
+        self.cleanup_done = False
+        self.signal_handlers_installed = False
 
         if self.interactive and not has_command("xdotool"):
             raise RuntimeError(
@@ -136,7 +156,8 @@ class MirrorApp:
 
         self.win = Gtk.Window()
         self.win.set_title(title or f"Mirror 0x{self.window_id:x}")
-        self.win.connect("destroy", Gtk.main_quit)
+        self.win.connect("destroy", self.on_destroy)
+        self.win.connect("focus-out-event", self.on_focus_out)
         self.win.connect("key-press-event", self.on_key_press)
         self.win.connect("key-release-event", self.on_key_release)
         self.win.set_keep_above(always_on_top)
@@ -162,6 +183,8 @@ class MirrorApp:
         self.win.add(self.area)
 
         self.attach_source_window()
+        if self.interactive:
+            self.install_cleanup_handlers()
         self.win.show_all()
 
         GLib.timeout_add(self.interval_ms, self.refresh_frame)
@@ -232,6 +255,60 @@ class MirrorApp:
         sw = max(320, source.get_width())
         sh = max(200, source.get_height())
         self.win.set_default_size(sw, sh)
+
+    def install_cleanup_handlers(self):
+        if self.signal_handlers_installed:
+            return
+        self.signal_handlers_installed = True
+        atexit.register(self.release_forwarded_input)
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous_handler = signal.getsignal(signum)
+
+            def handler(received, frame, previous=previous_handler):
+                if self.cleanup_done:
+                    return
+                self.release_forwarded_input()
+                if callable(previous):
+                    previous(received, frame)
+                    return
+                raise SystemExit(128 + received)
+
+            signal.signal(signum, handler)
+
+    def on_destroy(self, *_args):
+        self.release_forwarded_input()
+        Gtk.main_quit()
+
+    def on_focus_out(self, *_args):
+        self.release_forwarded_input()
+        return False
+
+    def release_forwarded_input(self):
+        if not self.interactive or self.cleanup_done:
+            return
+        self.cleanup_done = True
+        try:
+            keys_to_release = list(self.forwarded_keydowns)
+            keys_to_release.extend(
+                key for key in KNOWN_STUCK_MODIFIERS if key not in self.forwarded_keydowns
+            )
+            for key_name in keys_to_release:
+                self.release_key(key_name)
+
+            for button in list(self.forwarded_buttons):
+                self.release_button(button)
+        finally:
+            self.forwarded_keydowns.clear()
+            self.forwarded_buttons.clear()
+            self.cleanup_done = False
+
+    def release_key(self, key_name):
+        run_command(["xdotool", "keyup", "--window", str(self.window_id), key_name])
+        run_command(["xdotool", "keyup", key_name])
+
+    def release_button(self, button):
+        run_command(["xdotool", "mouseup", "--window", str(self.window_id), str(button)])
+        run_command(["xdotool", "mouseup", str(button)])
 
     def refresh_frame(self):
         if self.source_window is None:
@@ -453,7 +530,10 @@ class MirrorApp:
         return (event.state & required) == required
 
     def forward_key(self, command, key_name):
-        run_command(
+        if command == "keydown":
+            self.forwarded_keydowns.add(key_name)
+
+        proc = run_command(
             [
                 "xdotool",
                 command,
@@ -462,6 +542,12 @@ class MirrorApp:
                 key_name,
             ]
         )
+        if command == "keyup":
+            self.forwarded_keydowns.discard(key_name)
+        if proc is None or proc.returncode != 0:
+            self.release_forwarded_input()
+            return False
+        return True
 
     def map_to_source_coords(self, x, y):
         if not self.last_draw_transform:
@@ -528,15 +614,19 @@ class MirrorApp:
         self.area.grab_focus()
         if not self.forward_mouse_position(event):
             return True
-        run_command(
+        button = int(event.button)
+        self.forwarded_buttons.add(button)
+        proc = run_command(
             [
                 "xdotool",
                 "mousedown",
                 "--window",
                 str(self.window_id),
-                str(int(event.button)),
+                str(button),
             ]
         )
+        if proc is None or proc.returncode != 0:
+            self.release_forwarded_input()
         return True
 
     def on_button_release(self, _widget, event):
@@ -566,15 +656,19 @@ class MirrorApp:
             return False
         if not self.forward_mouse_position(event):
             return True
-        run_command(
+        button = int(event.button)
+        proc = run_command(
             [
                 "xdotool",
                 "mouseup",
                 "--window",
                 str(self.window_id),
-                str(int(event.button)),
+                str(button),
             ]
         )
+        self.forwarded_buttons.discard(button)
+        if proc is None or proc.returncode != 0:
+            self.release_forwarded_input()
         return True
 
     def on_pointer_motion(self, _widget, event):
